@@ -1909,7 +1909,7 @@ def test_stored_entry_matches_returned_result(mock_client, tmp_path):
 
 @patch('bot_engine.router.TICKET_TYPES', REAL_TICKET_TYPES)
 @patch('bot_engine.router.client')
-def test_empty_input_returns_skipped_with_decision_id_and_record(mock_client, tmp_path):
+def test_whitespace_only_input_returns_skipped_without_model_call(mock_client, tmp_path):
     """Empty input returns skipped with a decision ID and one persisted record."""
     with _tmp_project_root(tmp_path):
         result = classify_ticket("   ")
@@ -2397,7 +2397,6 @@ def test_policy_loader_rejects_unknown_fields():
 @patch('bot_engine.router.client')
 def test_evaluator_invocation_boundary(mock_client, tmp_path):
     """The evaluator runs only for a completed classification."""
-    from bot_engine import router as router_module
     original_evaluate = routing_policy.evaluate
     calls = []
 

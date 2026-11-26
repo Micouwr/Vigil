@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,6 @@ from tools.fallback_viewer import (
     CSV_COLUMNS,
     FallbackLogViewer,
     _parse_porcelain_z,
-    classify_legacy,
     main,
     resolve_current_policy,
     resolve_policy,
@@ -27,7 +27,10 @@ REAL_SCOPE = ROOT / "governance" / "config" / "scope.yaml"
 V10_TEXT = (REAL_POLICY_DIR / "v1.0.yaml").read_text(encoding="utf-8")
 FINGERPRINT = "498f5525795b0e2ccf4c8edf5da9600478811862d9bb7ba29340c5c8679e1ee7"
 HEAD = "64d6a254a15a1cd4e6106ed83533898e86db14d4"
-TS = "2026-11-19T10:00:00+00:00"
+# Relative to now (two days ago) so fixture records stay safely inside
+# any seven-day date-range window instead of aging out of it. A fixed
+# 2026-11-19 timestamp failed once the window moved past it.
+TS = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
 
 REASON_EMPTY_INPUT = ("No meaningful ticket content was available; "
                       "human review required as the deterministic handling.")
