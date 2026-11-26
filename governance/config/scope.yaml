@@ -13,6 +13,12 @@ intended_use:
 bot_config:
   model_name: "gemini-3.8-flash"
 
+# Routing policy version. The routing rules live in the versioned policy
+# artifact governance/config/routing_policies/v1.0.yaml, interpreted by
+# the shared module bot_engine/routing_policy.py (Rev11 Section 7).
+# The string-format escalation_rules are removed (G8).
+routing_policy_version: "1.0"
+
 ticket_types:
   - access_request
   - password_reset
@@ -21,13 +27,6 @@ ticket_types:
   - billing_question
   - compliance_flag
   - unknown
-
-escalation_rules:
-  - "if ticket_type == compliance_flag: escalate_to: human_agent"
-  - "if ticket_type == unknown: escalate_to: human_agent"
-  - "if confidence_score < 0.7: escalate_to: human_agent"
-  - "if contains_pii: escalate_to: human_agent"
-  - "else: route_to: automated_response"
 
 # Intended-state behavior, not implemented: the notify step below has no
 # notification mechanism behind it. What the code actually does on failure

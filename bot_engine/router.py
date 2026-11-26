@@ -1,6 +1,25 @@
+"""Router: classification pipeline per Rev11.
+
+classify_ticket runs the full pipeline in the G2 order: empty-input
+check, metadata validation, ID assignment, PII preprocessing,
+meaningful-text check, model call, model-output validation, evaluator
+invocation, persistence. Every path that passes metadata validation
+assigns a decision ID and persists a record. A metadata validation
+failure is an unexpected exception (G1): no result, no record.
+
+The router writes the three-field model (classification_status,
+routing_decision, handling_disposition) and the five failure
+indicators. It never writes contains_pii (retired, Section 6.5).
+The routing policy is loaded at startup from the versioned artifact
+(governance/config/routing_policies/v1.0.yaml) through the shared
+module bot_engine.routing_policy; the old string-format
+escalation_rules in scope.yaml are removed (G8).
+"""
 import importlib
 import json
+import math
 import os
+import subprocess
 import uuid
 import yaml
 from pathlib import Path
@@ -12,6 +31,8 @@ from google.genai import types
 from risk_controls.pii_filters import redact_pii, detect_pii_types, REDACTION_TOKENS, PII_PATTERNS
 from datetime import datetime, timezone
 
+from bot_engine import routing_policy
+
 # --- Configuration Loading ---
 
 def get_project_root() -> Path:
@@ -19,7 +40,7 @@ def get_project_root() -> Path:
     return Path(__file__).parent.parent
 
 def _validate_config(config: dict):
-    """Basic validation of scope.yaml: required keys present, thresholds sane.
+    """Validates scope.yaml: required keys present, values sane.
 
     Raises ValueError on a config that cannot support safe routing. Called by
     load_config, so a broken config fails loudly at import instead of silently
@@ -35,9 +56,9 @@ def _validate_config(config: dict):
     ticket_types = config.get("ticket_types")
     if not isinstance(ticket_types, list) or not ticket_types:
         raise ValueError("scope.yaml ticket_types must be a non-empty list")
-    rules = config.get("escalation_rules")
-    if not isinstance(rules, list) or not rules:
-        raise ValueError("scope.yaml escalation_rules must be a non-empty list")
+    policy_version = config.get("routing_policy_version")
+    if not isinstance(policy_version, str) or not routing_policy.is_valid_version(policy_version):
+        raise ValueError("scope.yaml routing_policy_version must be a version string")
 
 def load_config(config_path: Path | None = None):
     """Loads the main configuration from the YAML file."""
@@ -52,6 +73,14 @@ config = load_config()
 bot_config = config.get("bot_config", {})
 TICKET_TYPES = config.get("ticket_types", [])
 MODEL_NAME = bot_config.get("model_name", "gemini-3.8-flash")
+ROUTING_POLICY_VERSION = config.get("routing_policy_version")
+
+# Load and validate the routing policy at startup. A malformed policy
+# raises ValueError here, so the application fails loudly and no
+# classification is attempted without a usable policy (Section 7.1).
+POLICY = routing_policy.load_policy(
+    get_project_root() / "governance" / "config" / "routing_policies"
+    / routing_policy.artifact_filename(ROUTING_POLICY_VERSION))
 
 load_dotenv(get_project_root() / ".env")
 
@@ -68,12 +97,23 @@ class ModelOutputValidationError(ValueError):
     """A controlled model-output validation failure.
 
     Raised only for output the model returned that fails validation:
-    malformed JSON, a non-numeric confidence, or a confidence outside
-    0.0 to 1.0. It is a ValueError subclass, so direct callers that catch
-    ValueError still see it. The model block in classify_ticket catches
-    this type specifically, so a plain ValueError from prompt preparation
-    or response processing is a programming error and propagates as
-    classify_failed instead of becoming api_failed.
+    malformed JSON, a missing or invalid category, a missing,
+    non-numeric, Boolean, non-finite, or out-of-range confidence. It is
+    a ValueError subclass, so direct callers that catch ValueError still
+    see it. The model block in classify_ticket catches this type
+    specifically, so a plain ValueError from prompt preparation or
+    response processing is a programming error and propagates as
+    classify_failed instead of becoming model_output_invalid.
+    """
+
+
+class ClientNotInitializedError(Exception):
+    """The Gemini client was not initialized, so no request was made.
+
+    A configuration failure, not a provider request failure. classify_ticket
+    catches it separately from ConnectionError and
+    ModelOutputValidationError, setting client_not_initialized True
+    (Section 4.3).
     """
 
 
@@ -111,6 +151,17 @@ def _provider_error_types() -> tuple[type[Exception], ...]:
 
 _PROVIDER_ERROR_TYPES = _provider_error_types()
 
+# --- Handling reasons (Section 4.5, exact values) ---
+
+REASON_EMPTY_INPUT = "No meaningful ticket content was available; human review required as the deterministic handling."
+REASON_MODEL_SKIP = "No meaningful text remained after PII redaction; human review required as the deterministic handling."
+REASON_API_FAILED = "The API call failed; human review required as the fail-closed handling."
+REASON_MODEL_OUTPUT_INVALID = "The model response did not meet Vigil's requirements; human review required as the fail-closed handling."
+REASON_PII_DETECTION_FAILED = "PII screening could not be completed; human review required as a safeguard."
+REASON_PII_REDACTION_FAILED_DETECTED = "A configured PII pattern was detected and PII redaction failed; human review required."
+REASON_PII_REDACTION_FAILED_CLEAN = "PII redaction failed; human review required as a safeguard."
+REASON_CLIENT_NOT_INITIALIZED = "The AI client was not initialized; human review required as a safeguard."
+
 # --- Core Functions ---
 
 def prepare_prompt(ticket_text: str) -> str:
@@ -146,10 +197,11 @@ def invoke_llm(prompt: str) -> dict:
     a programming error in _strip_json_fence propagates as
     classify_failed, while malformed JSON from the model is a controlled
     model-output validation failure that raises
-    ModelOutputValidationError.
+    ModelOutputValidationError. An uninitialized client raises
+    ClientNotInitializedError, a separate category (Section 4.3).
     """
     if not client:
-        raise ConnectionError("Gemini client is not initialized. Check API key.")
+        raise ClientNotInitializedError("Gemini client is not initialized. Check API key.")
 
     try:
         response = client.models.generate_content(
@@ -173,106 +225,243 @@ def invoke_llm(prompt: str) -> dict:
 def process_llm_response(result: dict) -> tuple[str, float]:
     """Extracts and validates category and confidence from the LLM response.
 
-    A non-numeric confidence is a model-output validation failure and
-    raises ModelOutputValidationError, the same as a confidence outside
-    0.0 to 1.0.
+    The category must be a string and one of the seven in-scope
+    categories; an invalid or missing category is a model-output
+    validation failure and is rejected, not coerced to "unknown" with
+    confidence 0.0 (Section 4.1). The confidence must be a JSON number
+    (an int or a float, not a Boolean), finite, and in [0.0, 1.0]; a
+    missing, Boolean, non-numeric, non-finite, or out-of-range
+    confidence raises ModelOutputValidationError (Section 4.7).
     """
-    category = result.get("category", "unknown")
-    confidence = result.get("confidence", 0.0)
+    if not isinstance(result, dict):
+        raise ModelOutputValidationError("LLM response is not a JSON object")
+    category = result.get("category")
+    confidence = result.get("confidence")
 
-    if category not in TICKET_TYPES:
-        category = "unknown"
-        confidence = 0.0 # Confidence is unreliable if category is invalid
-
-    try:
-        confidence = float(confidence)
-    except (TypeError, ValueError):
-        raise ModelOutputValidationError(f"LLM returned non-numeric confidence: {confidence!r}")
+    if not isinstance(category, str) or category not in TICKET_TYPES:
+        raise ModelOutputValidationError(f"LLM returned an invalid category: {category!r}")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise ModelOutputValidationError(f"LLM returned a non-numeric confidence: {confidence!r}")
+    confidence = float(confidence)
+    if not math.isfinite(confidence):
+        raise ModelOutputValidationError(f"LLM returned a non-finite confidence: {confidence!r}")
     if not 0.0 <= confidence <= 1.0:
         raise ModelOutputValidationError(f"LLM returned confidence outside 0.0 to 1.0: {confidence}")
 
     return category, confidence
 
-# --- Escalation Rules ---
-# The rules below are declared in governance/config/scope.yaml as plain strings,
-# e.g. "if confidence_score < 0.7: escalate_to: human_agent". The parser here
-# turns them into evaluators so every classification result carries a routing
-# decision instead of the rules living only in documentation.
+# --- Evaluator provenance (Section 9.7) ---
 
-def _compare(left, op: str, right) -> bool:
-    if op == "==":
-        return left == right
-    if op == "<":
-        return left < right
-    if op == ">":
-        return left > right
-    if op == "<=":
-        return left <= right
-    if op == ">=":
-        return left >= right
+_GIT_TIMEOUT = 10
+_EVALUATOR_ENTRY = "bot_engine/routing_policy.py"
+
+def _run_git(args, cwd):
+    """Runs a git command with a 10-second timeout (G4).
+
+    Returns (returncode, stdout bytes), or None when git is unavailable
+    or the call times out. A timeout is treated as unknown, never clean.
+    """
+    try:
+        proc = subprocess.run(["git"] + args, cwd=str(cwd),
+                              capture_output=True, timeout=_GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (proc.returncode, proc.stdout)
+
+def _git_revision(repo_root):
+    """The full 40-character SHA-1 HEAD revision, or "unknown"."""
+    out = _run_git(["rev-parse", "HEAD"], repo_root)
+    if out is None:
+        return "unknown"
+    code, stdout = out
+    if code != 0:
+        return "unknown"
+    try:
+        rev = stdout.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return "unknown"
+    if len(rev) == 40 and all(ch in "0123456789abcdef" for ch in rev):
+        return rev
+    return "unknown"
+
+def _git_object_exists(repo_root, revision, rel):
+    """Whether a path exists in the commit at the given revision."""
+    out = _run_git(["cat-file", "-e", revision + ":" + rel], repo_root)
+    return out is not None and out[0] == 0
+
+def _git_show(repo_root, revision, rel):
+    """The committed bytes of a path, or None when absent or unreadable."""
+    out = _run_git(["show", revision + ":" + rel], repo_root)
+    if out is None or out[0] != 0:
+        return None
+    return out[1]
+
+def _git_reader(repo_root, revision):
+    """A scope reader backed by the Git object store at a revision."""
+    def read(rel):
+        data = _git_show(repo_root, revision, rel)
+        if data is None:
+            return None
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return read
+
+def _git_exists(repo_root, revision):
+    """An existence check backed by the Git object store at a revision."""
+    def check(rel):
+        return _git_object_exists(repo_root, revision, rel)
+    return check
+
+def _parse_porcelain_z(data):
+    """Parses `git status --porcelain --untracked-files=all -z` output.
+
+    Returns the set of repository-relative paths. Renames contribute
+    both the new path and the old path (Section 9.7).
+    """
+    paths = set()
+    fields = data.split(b"\x00")
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if len(field) < 4:
+            continue
+        status = field[:2]
+        paths.add(field[3:].decode("utf-8", errors="surrogateescape"))
+        if status[:1] == b"R":
+            if i < len(fields) and fields[i]:
+                paths.add(fields[i].decode("utf-8", errors="surrogateescape"))
+                i += 1
+    return paths
+
+def _target_in_commit(repo_root, revision, target):
+    """Whether an unresolved import target is a file in the commit."""
+    if "/" in target:
+        return False
+    parts = target.split(".")
+    for candidate in ("/".join(parts) + ".py",
+                      "/".join(parts) + "/__init__.py"):
+        if _git_object_exists(repo_root, revision, candidate):
+            return True
     return False
 
-def _parse_condition(condition_str: str):
-    """Parses a rule condition into a callable evaluated against a result dict."""
-    condition_str = condition_str.strip()
-    for op in ("==", "<=", ">=", "<", ">"):
-        if op in condition_str:
-            field, _, value = condition_str.partition(op)
-            field = field.strip()
-            value = value.strip()
-            if field == "confidence_score":
-                threshold = float(value)
-                return lambda result, f=field, t=threshold, o=op: _compare(float(result.get(f, 0.0)), o, t)
-            return lambda result, f=field, v=value, o=op: _compare(str(result.get(f, "")), o, v)
-    # Bare flag, e.g. "contains_pii": matches when the flag is truthy.
-    field = condition_str
-    return lambda result, f=field: bool(result.get(f, False))
+def _read_working_file(repo_root, rel):
+    """The working-tree bytes of a path, or None when absent."""
+    try:
+        return (repo_root / rel).read_bytes()
+    except OSError:
+        return None
 
-def _parse_action(action_str: str) -> str:
-    """Parses a rule action such as 'escalate_to: human_agent' into a route name."""
-    _, _, route = action_str.strip().partition(":")
-    route = route.strip()
-    if not route:
-        raise ValueError(f"Unparseable escalation action: {action_str!r}")
-    return route
+def _evaluator_provenance(repo_root):
+    """Returns (evaluator_revision, evaluator_revision_status).
 
-def _parse_escalation_rule(rule_str: str):
-    """Parses one 'if <condition>: <action>' or 'else: <action>' rule string."""
-    text = rule_str.strip()
-    if text.startswith("else:"):
-        return (lambda result: True), _parse_action(text[len("else:"):]), text
-    if text.startswith("if "):
-        condition_part, _, action_part = text[len("if "):].partition(":")
-        if not action_part:
-            raise ValueError(f"Unparseable escalation rule: {rule_str!r}")
-        return _parse_condition(condition_part), _parse_action(action_part), text
-    raise ValueError(f"Unparseable escalation rule: {rule_str!r}")
-
-def _load_escalation_rules():
-    """Parses the escalation_rules list from scope.yaml.
-
-    A malformed rule raises ValueError, failing loudly at import: a silently
-    dropped rule would degrade governance invisibly, and a dropped confidence
-    rule could let a low-confidence ticket reach automated response.
+    Runtime Git detection (G6): the revision is `git rev-parse HEAD`;
+    "unknown" when git is unavailable, the root is not a repository,
+    or the revision is not a 40-character SHA-1. The status is
+    established by the working-tree check below (Section 9.7).
     """
-    parsed = []
-    for rule_str in config.get("escalation_rules", []):
-        parsed.append(_parse_escalation_rule(str(rule_str)))
-    return parsed
+    revision = _git_revision(repo_root)
+    if revision == "unknown":
+        return ("unknown", "unknown")
+    return (revision, _working_tree_status(repo_root, revision))
 
-ESCALATION_RULES = _load_escalation_rules()
+def _working_tree_status(repo_root, revision):
+    """verified_clean, working_tree_modified, or unknown (Section 9.7).
 
-def evaluate_routing(result: dict) -> dict:
+    The evaluator source scope is the union of the transitive closure
+    computed from the committed revision and the transitive closure
+    computed from the working tree. A demonstrated source difference
+    (a file added, modified, deleted, or renamed in the union scope)
+    gives working_tree_modified. An inability to establish the state
+    reliably gives unknown, never clean. verified_clean requires a
+    complete scope, successful Git status collection, and no difference
+    in the direct byte comparison of every file in the union scope.
     """
-    Applies the escalation rules from governance/config/scope.yaml in order and
-    returns the routing decision for a classification result, e.g.
-    {"route": "human_agent", "reason": "if confidence_score < 0.7: escalate_to: human_agent"}.
+    entry_rel = _EVALUATOR_ENTRY
+    entry_path = repo_root / entry_rel
+    if not entry_path.is_file():
+        if _git_object_exists(repo_root, revision, entry_rel):
+            return "working_tree_modified"
+        return "unknown"
+    if _git_object_exists(repo_root, revision, entry_rel):
+        try:
+            committed_scope, committed_unresolved = routing_policy.discover_scope(
+                entry_path, repo_root,
+                reader=_git_reader(repo_root, revision),
+                exists=_git_exists(repo_root, revision))
+        except ValueError:
+            return "unknown"
+    else:
+        committed_scope, committed_unresolved = set(), []
+    try:
+        working_scope, working_unresolved = routing_policy.discover_scope(
+            entry_path, repo_root)
+    except ValueError:
+        return "unknown"
+    for target in working_unresolved:
+        if _target_in_commit(repo_root, revision, target):
+            return "working_tree_modified"
+    union = committed_scope | working_scope
+    status_out = _run_git(["status", "--porcelain", "--untracked-files=all", "-z"],
+                          repo_root)
+    if status_out is None or status_out[0] != 0:
+        return "unknown"
+    if _parse_porcelain_z(status_out[1]) & union:
+        return "working_tree_modified"
+    for rel in union:
+        committed = _git_show(repo_root, revision, rel)
+        working = _read_working_file(repo_root, rel)
+        if (committed is None) != (working is None):
+            return "working_tree_modified"
+        if committed is not None and committed != working:
+            return "working_tree_modified"
+    if committed_unresolved or working_unresolved:
+        return "unknown"
+    return "verified_clean"
+
+# --- Result construction ---
+
+def _make_result(*, decision_id, classification_status, routing_decision,
+                 handling_disposition, ticket_type, confidence_score,
+                 pii_detection_completed, pii_detected, failure_kind,
+                 api_failed=False, preprocessing_failed=False,
+                 model_output_invalid=False, client_not_initialized=False,
+                 evaluator_failed=False, handling_reason=None,
+                 skip_reason=None, model_skip=None):
+    """Builds a result dict with every Rev11 result field (Section 5.3).
+
+    handling_reason is set only for failed and skipped results.
+    skip_reason is set only for skipped results. model_skip is set only
+    where the spec requires a specific value (empty input False,
+    no-meaningful-text True); for completed and failed records it is
+    absent, which the viewer treats as equivalent to False (Section 4.4).
     """
-    for condition, route, rule_text in ESCALATION_RULES:
-        if condition(result):
-            return {"route": route, "reason": rule_text}
-    # Fail safe: if no rule matches, escalate to a human.
-    return {"route": "human_agent", "reason": "no matching rule; defaulted to human review"}
+    result = {
+        "classification_status": classification_status,
+        "routing_decision": routing_decision,
+        "handling_disposition": handling_disposition,
+        "ticket_type": ticket_type,
+        "confidence_score": confidence_score,
+        "model": MODEL_NAME,
+        "decision_id": decision_id,
+        "pii_detection_completed": pii_detection_completed,
+        "pii_detected": pii_detected,
+        "failure_kind": failure_kind,
+        "api_failed": api_failed,
+        "preprocessing_failed": preprocessing_failed,
+        "model_output_invalid": model_output_invalid,
+        "client_not_initialized": client_not_initialized,
+        "evaluator_failed": evaluator_failed,
+    }
+    if handling_reason is not None:
+        result["handling_reason"] = handling_reason
+    if skip_reason is not None:
+        result["skip_reason"] = skip_reason
+    if model_skip is not None:
+        result["model_skip"] = model_skip
+    return result
 
 # --- Logging: metadata validation, preparation, persistence ---
 
@@ -352,21 +541,35 @@ def _extract_sender_domain(sender):
         return match.group(0).split("@", 1)[1].lower()
     return None
 
-def _prepare_primary_entry(ticket_text, result, decision_id, attempt_timestamp,
-                           subject=None, sender=None, source_ticket_id=None,
-                           failure_kind=None, pii_types=None):
+def _preprocess_metadata(subject, sender):
+    """Redacts subject and sender once and extracts the sender domain.
+
+    Runs in classify_ticket after metadata validation (Section 6.2).
+    Returns (redacted_subject, redacted_sender, sender_domain). The
+    redacted values and the domain are what persistence receives; the
+    original subject and sender never reach the persistence layer.
+    """
+    redacted_subject = redact_pii(subject) if subject is not None else None
+    redacted_sender = redact_pii(sender) if sender is not None else None
+    sender_domain = _extract_sender_domain(sender) if sender is not None else None
+    return redacted_subject, redacted_sender, sender_domain
+
+def _prepare_primary_entry(stored_ticket, result, decision_id, attempt_timestamp,
+                           redacted_subject=None, redacted_sender=None,
+                           sender_domain=None, source_ticket_id=None,
+                           pii_types=None, failure_kind=None):
     """Prepares one primary decision-record entry (persistence step 1).
 
-    Receives already-validated metadata and performs no validation itself.
-    Normal mode detects PII types and redacts the ticket text, redacts
-    subject and sender, and extracts sender_domain from the original sender
-    value before redaction. Failure mode withholds the ticket text and never
-    calls detect_pii_types or redact_pii on it, and prepares metadata
-    independently. The stored nested result carries decision_id but never
-    the persistence fields logging_failed, record_status,
-    record_failure_category, or persistence_error_type. Returns a complete
-    safe prepared entry, or raises: a preparation failure means no entry is
-    persisted, partial or raw.
+    Receives only pre-processed values: the stored ticket (redacted text
+    or a withheld marker), the result dict, and the pre-processed
+    metadata. It performs no PII detection or redaction on any field and
+    stores exactly what it is given (Section 6.2). The stored nested
+    result carries decision_id but never the persistence fields
+    logging_failed, record_status, record_failure_category, or
+    persistence_error_type. The entry carries schema_version 1 and the
+    policy and evaluator provenance (Section 5.2). pii_types is omitted
+    when empty (G3). Returns a complete prepared entry, or raises: a
+    preparation failure means no entry is persisted, partial or raw.
     """
     stored_result = {
         key: value for key, value in result.items()
@@ -374,35 +577,30 @@ def _prepare_primary_entry(ticket_text, result, decision_id, attempt_timestamp,
                        "record_failure_category", "persistence_error_type")
     }
     stored_result["decision_id"] = decision_id
+    revision, revision_status = _evaluator_provenance(get_project_root())
 
     entry = {
+        "schema_version": 1,
+        "routing_policy_version": POLICY.version,
+        "routing_policy_fingerprint": POLICY.fingerprint,
+        "evaluator_version": routing_policy.EVALUATOR_VERSION,
+        "evaluator_revision": revision,
+        "evaluator_revision_status": revision_status,
         "decision_id": decision_id,
-        "ticket": None,
+        "ticket": stored_ticket,
         "result": stored_result,
         "timestamp": attempt_timestamp.isoformat(),
+        "detection_failed": failure_kind == "detection",
+        "redaction_failed": failure_kind == "redaction",
     }
-
-    if failure_kind is not None:
-        entry["ticket"] = f"[Ticket withheld: PII {failure_kind} failed]"
-        if failure_kind == "detection":
-            entry["detection_failed"] = True
-        else:
-            entry["redaction_failed"] = True
-            if pii_types:
-                entry["pii_types"] = pii_types
-    else:
-        derived_types = detect_pii_types(ticket_text)
-        entry["ticket"] = redact_pii(ticket_text)
-        if derived_types:
-            entry["pii_types"] = derived_types
-
-    if subject is not None:
-        entry["subject"] = redact_pii(subject)
-    if sender is not None:
-        entry["sender"] = redact_pii(sender)
-        domain = _extract_sender_domain(sender)
-        if domain is not None:
-            entry["sender_domain"] = domain
+    if pii_types:
+        entry["pii_types"] = pii_types
+    if redacted_subject is not None:
+        entry["subject"] = redacted_subject
+    if redacted_sender is not None:
+        entry["sender"] = redacted_sender
+    if sender_domain is not None:
+        entry["sender_domain"] = sender_domain
     if source_ticket_id is not None:
         entry["source_ticket_id"] = source_ticket_id
     return entry
@@ -433,165 +631,370 @@ def _apply_persistence_outcome(result, recorded, failure_category, error_type):
         if error_type is not None:
             result["persistence_error_type"] = error_type
 
-def _log_fallback_validated(ticket_text, result, decision_id, attempt_timestamp,
-                            subject=None, sender=None, source_ticket_id=None):
-    """Logs one primary decision record for already-validated metadata and ID.
+def _log_fallback_validated(stored_ticket, result, decision_id, attempt_timestamp,
+                            redacted_subject=None, redacted_sender=None,
+                            sender_domain=None, source_ticket_id=None,
+                            pii_types=None, failure_kind=None):
+    """Logs one primary decision record for pre-processed values.
 
-    Performs the logging step for already-validated metadata and is what
-    classify_ticket calls. Returns (recorded, failure_category, error_type):
-    recorded True means the primary record was written; otherwise the
-    failure category is privacy_preparation_failed for a step 1 preparation
-    failure or storage_failed for a step 2 or step 3 failure, with
+    Performs the logging step for values that classify_ticket (or
+    log_fallback) already pre-processed. Returns (recorded,
+    failure_category, error_type): recorded True means the primary record
+    was written; otherwise the failure category is
+    privacy_preparation_failed for a step 1 preparation failure or
+    storage_failed for a step 2 or step 3 failure, with
     persistence_error_type as the exception type name for storage failures
     and absent for preparation failures. Never raises for a persistence
     failure.
     """
     try:
         entry = _prepare_primary_entry(
-            ticket_text, result, decision_id, attempt_timestamp,
-            subject=subject, sender=sender, source_ticket_id=source_ticket_id,
+            stored_ticket, result, decision_id, attempt_timestamp,
+            redacted_subject=redacted_subject, redacted_sender=redacted_sender,
+            sender_domain=sender_domain, source_ticket_id=source_ticket_id,
+            pii_types=pii_types, failure_kind=failure_kind,
         )
     except Exception:
         return False, "privacy_preparation_failed", None
     return _persist_entry(entry, _day_path(attempt_timestamp))
 
+def _persist_result(result, decision_id, attempt_timestamp, stored_ticket,
+                    prepped_metadata, source_ticket_id, pii_types,
+                    failure_kind, metadata_prep_failed):
+    """One persistence attempt for a controlled result.
+
+    When metadata preprocessing failed, no entry is written and the
+    outcome is privacy_preparation_failed (the classification result is
+    still returned). Otherwise the entry is prepared and written, and the
+    outcome is applied to the result. Returns None.
+    """
+    if metadata_prep_failed:
+        _apply_persistence_outcome(result, False, "privacy_preparation_failed", None)
+        return
+    redacted_subject, redacted_sender, sender_domain = prepped_metadata
+    recorded, failure_category, error_type = _log_fallback_validated(
+        stored_ticket, result, decision_id, attempt_timestamp,
+        redacted_subject=redacted_subject, redacted_sender=redacted_sender,
+        sender_domain=sender_domain, source_ticket_id=source_ticket_id,
+        pii_types=pii_types, failure_kind=failure_kind,
+    )
+    _apply_persistence_outcome(result, recorded, failure_category, error_type)
+
 def classify_ticket(ticket_text: str, subject=None, sender=None, source_ticket_id=None) -> dict:
     """
     Classifies a support ticket using the Gemini 3 Flash model with governance layers.
 
-    PII detection and redaction run before the prompt is built. The ticket
-    text sent to the model is redacted, and the PII flag from pre-redaction
-    detection still forces human routing. If detection or redaction fails,
-    the ticket fails closed to human review with no model call.
+    Pipeline order (G2): empty-input check, metadata validation, ID
+    assignment, PII preprocessing, meaningful-text check, model call,
+    model-output validation, evaluator invocation, persistence. Every
+    path that passes metadata validation assigns one UUIDv4 decision ID
+    and one UTC timestamp and persists one record. A metadata validation
+    failure is an unexpected exception (G1): no result, no record.
 
-    Every non-empty attempt that passes metadata validation receives one
-    internally generated UUIDv4 decision ID and one UTC timestamp, captured
-    at ID assignment. Every controlled result that reaches the logging step
-    receives one primary decision-record attempt in a per-day file. The
-    returned result carries decision_id, logging_failed, and record_status;
-    the stored entry never carries the persistence fields.
+    PII preprocessing runs exactly once, before any model call, and
+    produces the one authoritative result: redacted text, pii_types, and
+    the PII fields. The original ticket text never reaches persistence.
+    If preprocessing fails, the ticket fails closed to human review with
+    no model call. The evaluator is invoked only for a completed
+    classification (Section 9.4).
 
-    Metadata (subject, sender, source_ticket_id) is validated before ID
-    assignment, is never included in the prompt, and is never parsed from
-    ticket text. A source ticket ID is an optional external reference under
-    an unenforced caller contract: it is stored verbatim up to 200
-    characters and must not carry credentials, personal information, or
-    other sensitive values.
+    The returned result carries the three-field model
+    (classification_status, routing_decision, handling_disposition),
+    the five failure indicators, and the persistence outcome fields.
+    It never carries contains_pii (retired, Section 6.5).
 
     Complies with ISO/IEC 42001:2023 requirements for AI system operation and monitoring.
     """
-    if not ticket_text or ticket_text.isspace():
-        empty_result = {
-            "ticket_type": "unknown",
-            "confidence_score": 0.0,
-            "contains_pii": False,
-            "model": MODEL_NAME,
-            "api_failed": False
-        }
-        empty_result["routing_decision"] = evaluate_routing(empty_result)
+    # Step 1: empty-input check. Whitespace-only input takes this path
+    # (J7): strip first, and if nothing remains, the input is empty.
+    if not ticket_text or not ticket_text.strip():
+        # G2: the empty-input path validates metadata before ID assignment,
+        # so an invalid subject on an empty ticket is a caller error (G1).
+        subject, sender, source_ticket_id = _validate_metadata(subject, sender, source_ticket_id)
+        decision_id = str(uuid.uuid4())
+        attempt_timestamp = datetime.now(timezone.utc)
+        try:
+            prepped_metadata = _preprocess_metadata(subject, sender)
+            metadata_prep_failed = False
+        except Exception:
+            prepped_metadata = (None, None, None)
+            metadata_prep_failed = True
+        empty_result = _make_result(
+            decision_id=decision_id,
+            classification_status="skipped",
+            routing_decision=None,
+            handling_disposition="human_review",
+            ticket_type=None,
+            confidence_score=None,
+            pii_detection_completed=False,
+            pii_detected=None,
+            failure_kind=None,
+            handling_reason=REASON_EMPTY_INPUT,
+            skip_reason="empty_input",
+            model_skip=False,
+        )
+        _persist_result(empty_result, decision_id, attempt_timestamp, "",
+                        prepped_metadata, source_ticket_id, None, None,
+                        metadata_prep_failed)
         return empty_result
 
-    # Validate metadata, then assign the ID and capture one timestamp.
+    # Step 2: metadata validation, then step 3: ID assignment.
     subject, sender, source_ticket_id = _validate_metadata(subject, sender, source_ticket_id)
     decision_id = str(uuid.uuid4())
     attempt_timestamp = datetime.now(timezone.utc)
+    try:
+        prepped_metadata = _preprocess_metadata(subject, sender)
+        metadata_prep_failed = False
+    except Exception:
+        prepped_metadata = (None, None, None)
+        metadata_prep_failed = True
 
-    category = "unknown"
-    confidence = 0.0
-    api_failed = False
-    model_skip = False
-
-    # PII preprocessing runs before any model call. Detection reads the
-    # original text; redaction produces a separate variable. ticket_text
-    # is never overwritten, so logging still receives the original text.
+    # Step 4: PII preprocessing, exactly once, before any model call.
+    # Detection reads the original text; redaction produces a separate
+    # variable. ticket_text is never overwritten.
     pii_types = []
     failure_kind = None
     try:
         pii_types = detect_pii_types(ticket_text)
     except Exception:
         failure_kind = "detection"
+    redacted_text = None
     if failure_kind is None:
         try:
             redacted_text = redact_pii(ticket_text)
         except Exception:
             failure_kind = "redaction"
     if failure_kind is not None:
-        failed_result = {
-            "ticket_type": "unknown",
-            "confidence_score": 0.0,
-            "contains_pii": True,
-            "model": MODEL_NAME,
-            "api_failed": False,
-            "decision_id": decision_id,
-            "preprocessing_failed": True,
-        }
-        failed_result["routing_decision"] = evaluate_routing(failed_result)
-        # Path A: the failure entry goes to the per-day file with the same
-        # decision ID, and never reaches the unconditional log call below.
-        try:
-            entry = _prepare_primary_entry(
-                ticket_text, failed_result, decision_id, attempt_timestamp,
-                subject=subject, sender=sender, source_ticket_id=source_ticket_id,
-                failure_kind=failure_kind, pii_types=pii_types,
+        if failure_kind == "detection":
+            failed_result = _make_result(
+                decision_id=decision_id,
+                classification_status="failed",
+                routing_decision=None,
+                handling_disposition="human_review",
+                ticket_type=None,
+                confidence_score=None,
+                pii_detection_completed=False,
+                pii_detected=None,
+                failure_kind="detection",
+                preprocessing_failed=True,
+                handling_reason=REASON_PII_DETECTION_FAILED,
             )
-        except Exception:
-            _apply_persistence_outcome(failed_result, False, "privacy_preparation_failed", None)
-            return failed_result
-        recorded, failure_category, error_type = _persist_entry(entry, _day_path(attempt_timestamp))
-        _apply_persistence_outcome(failed_result, recorded, failure_category, error_type)
+            _persist_result(failed_result, decision_id, attempt_timestamp,
+                            "[Ticket withheld: PII detection failed]",
+                            prepped_metadata, source_ticket_id, None,
+                            "detection", metadata_prep_failed)
+        else:
+            pii_detected = len(pii_types) > 0
+            failed_result = _make_result(
+                decision_id=decision_id,
+                classification_status="failed",
+                routing_decision=None,
+                handling_disposition="human_review",
+                ticket_type=None,
+                confidence_score=None,
+                pii_detection_completed=True,
+                pii_detected=pii_detected,
+                failure_kind="redaction",
+                preprocessing_failed=True,
+                handling_reason=(REASON_PII_REDACTION_FAILED_DETECTED
+                                 if pii_detected
+                                 else REASON_PII_REDACTION_FAILED_CLEAN),
+            )
+            _persist_result(failed_result, decision_id, attempt_timestamp,
+                            "[Ticket withheld: PII redaction failed]",
+                            prepped_metadata, source_ticket_id, pii_types,
+                            "redaction", metadata_prep_failed)
         return failed_result
-    pii_flag = len(pii_types) > 0
+    pii_detected = len(pii_types) > 0
 
-    # Meaningful-text check: strip the redaction tokens and whitespace.
-    # A ticket with nothing left skips the model call and keeps the
-    # step 2 flag, so literal token text alone does not count as PII.
+    # Step 5: meaningful-text check. Strip the redaction tokens and
+    # whitespace; a ticket with nothing left skips the model call.
     remaining = redacted_text
     for token in REDACTION_TOKENS.values():
         remaining = remaining.replace(token, "")
-    if remaining.strip():
-        # Prompt preparation sits outside the try: a programming error
-        # here (for example a ValueError from a malformed prompt template)
-        # is an unexpected classification exception and propagates as
-        # classify_failed, not an API failure. Only the model call and
-        # response processing are inside, and only their controlled
-        # failures become api_failed.
-        prompt = prepare_prompt(redacted_text)
-        try:
-            llm_result = invoke_llm(prompt)
-            category, confidence = process_llm_response(llm_result)
-        except (ConnectionError, ModelOutputValidationError) as e:
-            api_failed = True
-            try:
-                log_llm_error(ticket_text, str(e), decision_id=decision_id)
-            except Exception:
-                # Diagnostic failure must not block the primary record and
-                # must not set the primary persistence outcome.
-                pass
-    else:
-        model_skip = True
+    if not remaining.strip():
+        skipped_result = _make_result(
+            decision_id=decision_id,
+            classification_status="skipped",
+            routing_decision=None,
+            handling_disposition="human_review",
+            ticket_type=None,
+            confidence_score=None,
+            pii_detection_completed=True,
+            pii_detected=pii_detected,
+            failure_kind=None,
+            handling_reason=REASON_MODEL_SKIP,
+            skip_reason="no_meaningful_text",
+            model_skip=True,
+        )
+        _persist_result(skipped_result, decision_id, attempt_timestamp,
+                        redacted_text, prepped_metadata, source_ticket_id,
+                        pii_types, None, metadata_prep_failed)
+        return skipped_result
 
-    # Routing reads the raw confidence; the returned score is rounded below.
-    final_result = {
+    # Steps 6 and 7: model call and model-output validation. Prompt
+    # preparation sits outside the try: a programming error here (for
+    # example a ValueError from a malformed prompt template) is an
+    # unexpected classification exception and propagates as
+    # classify_failed, not a controlled failure. Only the model call and
+    # response processing are inside, and only their controlled failures
+    # become failed results.
+    prompt = prepare_prompt(redacted_text)
+    try:
+        llm_result = invoke_llm(prompt)
+        category, confidence = process_llm_response(llm_result)
+    except ClientNotInitializedError as e:
+        failed_result = _make_result(
+            decision_id=decision_id,
+            classification_status="failed",
+            routing_decision=None,
+            handling_disposition="human_review",
+            ticket_type=None,
+            confidence_score=None,
+            pii_detection_completed=True,
+            pii_detected=pii_detected,
+            failure_kind=None,
+            client_not_initialized=True,
+            handling_reason=REASON_CLIENT_NOT_INITIALIZED,
+        )
+        try:
+            log_llm_error(ticket_text, str(e), decision_id=decision_id)
+        except Exception:
+            pass
+        _persist_result(failed_result, decision_id, attempt_timestamp,
+                        redacted_text, prepped_metadata, source_ticket_id,
+                        pii_types, None, metadata_prep_failed)
+        return failed_result
+    except ConnectionError as e:
+        failed_result = _make_result(
+            decision_id=decision_id,
+            classification_status="failed",
+            routing_decision=None,
+            handling_disposition="human_review",
+            ticket_type=None,
+            confidence_score=None,
+            pii_detection_completed=True,
+            pii_detected=pii_detected,
+            failure_kind=None,
+            api_failed=True,
+            handling_reason=REASON_API_FAILED,
+        )
+        try:
+            log_llm_error(ticket_text, str(e), decision_id=decision_id)
+        except Exception:
+            pass
+        _persist_result(failed_result, decision_id, attempt_timestamp,
+                        redacted_text, prepped_metadata, source_ticket_id,
+                        pii_types, None, metadata_prep_failed)
+        return failed_result
+    except ModelOutputValidationError as e:
+        failed_result = _make_result(
+            decision_id=decision_id,
+            classification_status="failed",
+            routing_decision=None,
+            handling_disposition="human_review",
+            ticket_type=None,
+            confidence_score=None,
+            pii_detection_completed=True,
+            pii_detected=pii_detected,
+            failure_kind=None,
+            model_output_invalid=True,
+            handling_reason=REASON_MODEL_OUTPUT_INVALID,
+        )
+        try:
+            log_llm_error(ticket_text, str(e), decision_id=decision_id)
+        except Exception:
+            pass
+        _persist_result(failed_result, decision_id, attempt_timestamp,
+                        redacted_text, prepped_metadata, source_ticket_id,
+                        pii_types, None, metadata_prep_failed)
+        return failed_result
+
+    # Step 8: evaluator invocation, only for a completed classification.
+    # The evaluator checks the PII precondition before any rule (Section 9.3).
+    eval_input = {
         "ticket_type": category,
         "confidence_score": confidence,
-        "contains_pii": pii_flag,
-        "model": MODEL_NAME,
-        "api_failed": api_failed,
-        "decision_id": decision_id,
+        "pii_detected": pii_detected,
     }
-    if model_skip:
-        final_result["model_skip"] = True
-    final_result["routing_decision"] = evaluate_routing(final_result)
-    final_result["confidence_score"] = round(confidence, 2)
+    decision, failure = routing_policy.evaluate(POLICY, eval_input)
+    if failure is not None:
+        reason = failure["handling_reason"]
+        field = failure.get("field")
+        if field == "ticket_type":
+            ticket_value = None
+            confidence_value = confidence if _valid_confidence(confidence) else None
+        elif field == "confidence_score":
+            ticket_value = category if category in TICKET_TYPES else None
+            confidence_value = None
+        elif reason == routing_policy.PII_INVARIANT_REASON:
+            ticket_value = category
+            confidence_value = confidence
+            failed_result = _make_result(
+                decision_id=decision_id,
+                classification_status="failed",
+                routing_decision=None,
+                handling_disposition="human_review",
+                ticket_type=ticket_value,
+                confidence_score=confidence_value,
+                pii_detection_completed=False,
+                pii_detected=None,
+                failure_kind=None,
+                evaluator_failed=True,
+                handling_reason=reason,
+            )
+            _persist_result(failed_result, decision_id, attempt_timestamp,
+                            "[Ticket withheld: PII state unavailable]",
+                            prepped_metadata, source_ticket_id, None, None,
+                            metadata_prep_failed)
+            return failed_result
+        else:
+            ticket_value = category
+            confidence_value = confidence
+        failed_result = _make_result(
+            decision_id=decision_id,
+            classification_status="failed",
+            routing_decision=None,
+            handling_disposition="human_review",
+            ticket_type=ticket_value,
+            confidence_score=confidence_value,
+            pii_detection_completed=True,
+            pii_detected=pii_detected,
+            failure_kind=None,
+            evaluator_failed=True,
+            handling_reason=reason,
+        )
+        _persist_result(failed_result, decision_id, attempt_timestamp,
+                        redacted_text, prepped_metadata, source_ticket_id,
+                        pii_types, None, metadata_prep_failed)
+        return failed_result
 
-    # Unconditional logging (Path C): every controlled result that reaches
-    # this step receives one primary decision-record attempt.
-    recorded, failure_category, error_type = _log_fallback_validated(
-        ticket_text, final_result, decision_id, attempt_timestamp,
-        subject=subject, sender=sender, source_ticket_id=source_ticket_id,
+    # Step 9: completed classification. The persisted confidence is the
+    # exact model-produced value, so the viewer can reproduce the routing
+    # decision from the persisted fields (Section 11.1). It is not rounded.
+    handling = ("automated_handling" if decision["route"] == "automated_response"
+                else "human_review")
+    completed_result = _make_result(
+        decision_id=decision_id,
+        classification_status="completed",
+        routing_decision=decision,
+        handling_disposition=handling,
+        ticket_type=category,
+        confidence_score=confidence,
+        pii_detection_completed=True,
+        pii_detected=pii_detected,
+        failure_kind=None,
     )
-    _apply_persistence_outcome(final_result, recorded, failure_category, error_type)
-    return final_result
+    _persist_result(completed_result, decision_id, attempt_timestamp,
+                    redacted_text, prepped_metadata, source_ticket_id,
+                    pii_types, None, metadata_prep_failed)
+    return completed_result
+
+def _valid_confidence(value):
+    """Whether a confidence value independently satisfies the validation rules."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and 0.0 <= value <= 1.0
 
 # --- Governance and Auditing ---
 
@@ -646,11 +1049,13 @@ def log_fallback(ticket_text: str, result: dict, subject=None, sender=None, sour
     """Governance: Log a controlled decision for human review and audit.
 
     Writes one primary decision-record attempt to the per-day file for the
-    captured attempt timestamp. The stored ticket text is always redacted
-    with redact_pii, and pii_types are derived from the original text and
-    included when non-empty. Redaction covers 4 PII types only, and
-    applying the existing redaction function consistently does not
-    guarantee all personal or sensitive information is removed.
+    captured attempt timestamp. PII preprocessing runs once here, before
+    the persistence call: the ticket is detected and redacted, subject and
+    sender are redacted, and the sender domain is extracted. Only those
+    pre-processed values reach the persistence layer (Section 6.2); the
+    original ticket text, subject, and sender never do. A preprocessing
+    failure here means no record is written, matching the persistence
+    layer's never-raises contract.
 
     A direct caller must supply a result containing a valid decision ID, a
     non-empty string in UUIDv4 format. A missing or non-string decision_id
@@ -658,12 +1063,38 @@ def log_fallback(ticket_text: str, result: dict, subject=None, sender=None, sour
     ValueError, both before any write. Metadata is validated the same way
     as in classify_ticket. A source ticket ID is an optional external
     reference under an unenforced caller contract: it is stored verbatim up
-    to 200 characters and must not carry credentials, personal
-    information, or other sensitive values. This function does not generate
-    decision IDs and does not set persistence fields on the result.
+    to 200 characters and must not carry credentials, personal information, or
+    other sensitive values. This function does not generate decision IDs and
+    does not set persistence fields on the result.
     """
     subject, sender, source_ticket_id = _validate_metadata(subject, sender, source_ticket_id)
     decision_id = _validate_decision_id(result)
     attempt_timestamp = datetime.now(timezone.utc)
-    _log_fallback_validated(ticket_text, result, decision_id, attempt_timestamp,
-                            subject=subject, sender=sender, source_ticket_id=source_ticket_id)
+    failure_kind = result.get("failure_kind") if isinstance(result, dict) else None
+    try:
+        pii_types = detect_pii_types(ticket_text)
+    except Exception:
+        return
+    try:
+        redacted_text = redact_pii(ticket_text)
+    except Exception:
+        return
+    try:
+        redacted_subject, redacted_sender, sender_domain = _preprocess_metadata(subject, sender)
+    except Exception:
+        return
+    if failure_kind == "detection":
+        stored_ticket = "[Ticket withheld: PII detection failed]"
+        pii_types = []
+    elif failure_kind == "redaction":
+        stored_ticket = "[Ticket withheld: PII redaction failed]"
+    else:
+        stored_ticket = redacted_text
+        failure_kind = None
+    _log_fallback_validated(stored_ticket, result, decision_id, attempt_timestamp,
+                            redacted_subject=redacted_subject,
+                            redacted_sender=redacted_sender,
+                            sender_domain=sender_domain,
+                            source_ticket_id=source_ticket_id,
+                            pii_types=pii_types,
+                            failure_kind=failure_kind)

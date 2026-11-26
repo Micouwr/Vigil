@@ -1,0 +1,27 @@
+# Routing policy version 1.0.
+# Immutable artifact. Once released and used for decisions, do not edit
+# this file. A policy change requires a new version file.
+# Fingerprint: SHA-256 hex digest of the canonical rules (Rev11 7.4).
+routing_policy_version: "1.0"
+fingerprint: "498f5525795b0e2ccf4c8edf5da9600478811862d9bb7ba29340c5c8679e1ee7"
+rules:
+  - rule_id: compliance_escalation
+    condition: 'ticket_type == "compliance_flag"'
+    route: human_agent
+    reason: Compliance-related ticket requires human review
+  - rule_id: unknown_type_escalation
+    condition: 'ticket_type == "unknown"'
+    route: human_agent
+    reason: Ticket type could not be determined; human review required
+  - rule_id: confidence_escalation
+    condition: confidence_score < 0.7
+    route: human_agent
+    reason: Confidence below the configured threshold
+  - rule_id: pii_escalation
+    condition: pii_detected
+    route: human_agent
+    reason: PII detected
+  - rule_id: default_automated_response
+    condition: else
+    route: automated_response
+    reason: No preceding escalation rule matched
