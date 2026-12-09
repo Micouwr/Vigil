@@ -341,7 +341,7 @@ This document provides a comprehensive mapping between the Vigil prototype's fea
 
 ## Compliance Assessment
 
-**Overall Status:** 93.4% compliant with ISO/IEC 42001:2023
+**Overall Status:** Self-assessment score 93.4% against ISO/IEC 42001:2023 under the scoring method below. This is a project self-assessment, not certification or an independent conformity assessment.
 
 **Method:** Each of the 61 requirement rows in this document was scored against its cited evidence: fully met counts as 1, partially met as 0.5, not met as 0. Result: 53 fully met, 8 partially met, 0 not met. (53 + 4) / 61 = 93.4%. The 8 partial items are the rows marked PARTIAL above: config validation (6.1), version history reference (8.3), internal audits (9.2), management review and review inputs (9.3), corrective-action evaluation (10.2), and improvement effectiveness and feedback mechanisms (10.3).
 

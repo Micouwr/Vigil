@@ -16,7 +16,6 @@ This directory contains tools for monitoring, auditing, and analyzing the Vigil 
 ```
 tools/
 ├── README.md (This file)
-├── __init__.py (Package initialization)
 └── fallback_viewer.py (Fallback log analysis tool)
 ```
 
@@ -49,6 +48,8 @@ tools/
 **Human Routing Rate:** Human Routing Rate equals human-routed completed classifier decisions divided by all completed classifier decisions represented by the viewer population. API failures, PII preprocessing failures, and meaningful-text skips (model_skip True) are excluded from the denominator and reported separately. A zero denominator is reported as unavailable. The statistics describe the available recorded population, not a guaranteed complete population of all attempts. A lower Human Routing Rate is not automatically an improvement: it could mean less oversight.
 
 **Average confidence:** Average confidence is the mean over completed decisions with a valid finite numeric confidence score, excluding API failures, preprocessing failures, and model skips. The same population rule applies to the average by route.
+
+**Decision-record persistence:** The decision log is single-writer: the router is the only writer. Each entry carries a UUIDv4 decision ID assigned when the ticket arrives, plus the optional source ticket ID and redacted subject and sender when supplied, and the routing decision. Diagnostic fields about a failed write (record status, failure category, error type) appear in the returned result only and are never stored in the log entry. There is no automatic deletion, rotation, or enforced retention period for the primary per-day decision logs in Vigil itself; the operator is responsible for deleting old day files. This does not describe the optional rotation script for the legacy fallback log and LLM error log, which does not rotate primary decision logs. Record confirmation and "Persistence not confirmed" reporting are defined in `governance/ai_policy.md`.
 
 ---
 

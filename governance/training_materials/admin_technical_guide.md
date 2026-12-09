@@ -182,12 +182,10 @@ ticket_types:
   - compliance_flag
   - unknown
 
-escalation_rules:
-  - "if ticket_type == compliance_flag: escalate_to: human_agent"
-  - "if confidence_score < 0.7: escalate_to: human_agent"
-  - "if contains_pii: escalate_to: human_agent"
-  - "else: route_to: automated_response"
+routing_policy_version: "1.0"
 ```
+
+Routing rules live in governance/config/routing_policies/v1.0.yaml and are interpreted by bot_engine/routing_policy.py. The former string-format escalation_rules structure has been removed.
 
 ---
 
@@ -195,7 +193,7 @@ escalation_rules:
 
 Logging is unconditional: every non-empty attempt that produces a controlled result and reaches the primary logging step receives a primary decision-record attempt, stored in a per-day file under `logs/`. There is no audit threshold and no separate log threshold to tune.
 
-Routing uses the 0.7 rule in escalation_rules: a ticket with a confidence score below 0.7 routes to a human. The 0.7 routing threshold is an initial operating value, not derived from production data. Change it only with a calibration basis, not to chase a rate.
+Routing uses the 0.7 confidence rule in the versioned routing policy artifact: a ticket with a confidence score below 0.7 routes to a human. The 0.7 routing threshold is an initial operating value, not derived from production data. Change it only with a calibration basis, not to chase a rate.
 
 ---
 
@@ -213,7 +211,7 @@ Routing uses the 0.7 rule in escalation_rules: a ticket with a confidence score 
 
 **To Change Model:**
 1. Edit `governance/config/scope.yaml`
-2. Modify `model_name: "gemini-3.8-flash"` to desired model
+2. Modify bot_config.model_name in governance/config/scope.yaml to the desired model.
 3. Test with sample tickets
 4. Monitor performance and accuracy
 
@@ -608,8 +606,9 @@ python tools/fallback_viewer.py --date-range 7 --stats-only
 **Possible Causes:**
 
 1. **Routing threshold needs calibration**
-   - Review `governance/config/scope.yaml`
+   - Review the routing rules in `governance/config/routing_policies/v1.0.yaml`
    - Change the 0.7 routing threshold only with a calibration basis, not to chase a rate
+   - Do not edit a released routing policy artifact in place. A policy change requires a new version file, with `routing_policy_version` in `governance/config/scope.yaml` updated to reference it.
 
 2. **Prompt needs tuning**
    - Review `prompts/classification_prompt.txt`

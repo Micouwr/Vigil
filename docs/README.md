@@ -94,7 +94,7 @@ docs/
 - All 10 ISO/IEC 42001:2023 clauses with detailed mappings
 - Evidence files for each requirement (22 supporting files documented)
 - 8 identified risks with mitigations
-- Compliance status tracking (93.4% compliant)
+- Compliance status tracking (self-assessment score 93.4% under the documented scoring method; not certification or an independent conformity assessment)
 - Prototype feature alignment
 - Comprehensive compliance checklist
 
