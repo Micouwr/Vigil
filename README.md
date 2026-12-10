@@ -257,9 +257,11 @@ Common issues are covered in the operator quick guide (`docs/operator_quick_guid
 This is a personal portfolio project demonstrating ISO/IEC 42001 governance controls in a working AI system. 
 
 If you notice issues or have suggestions:
-1. Check existing issues in the repository
-2. Create a detailed issue report
-3. Include steps to reproduce (if applicable)
+1. [Check existing issues](https://github.com/Micouwr/Vigil/issues) in the repository.
+2. [Create a detailed issue report](https://github.com/Micouwr/Vigil/issues/new).
+3. Include steps to reproduce, if applicable.
+
+You can also email [hq.vigil@gmail.com](mailto:hq.vigil@gmail.com).
 
 ---
 
