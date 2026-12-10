@@ -8,6 +8,18 @@ Tested on 26 real tickets: 88.5% right. All six labeled PII instances in the eva
 
 Built with Google Gemini 3.8 Flash to demonstrate practical application of AI management system requirements.
 
+## Current state
+
+Working prototype: classification and governed routing. Basic GUI is demo harness only. Automated response is routing outcome, no intake or sending implementation. Not finished product.
+
+## Product direction
+
+GUI operational-intelligence application, bounded AI judgment within each organization's authority structure. Longer-term vision, not current scope.
+
+## Governance evidence
+
+Matrix Rev11 governing. Ten C2 findings formally closed; C2 itself remains open, 003/004 candidate-dependent. Release-stage blockers R8, C2, C3. FA-R1 open pending classification. Full PC suite 138/139, case 111 FAILED under bounded exception.
+
 ## Why "Vigil"?
 
 A vigil is keeping watch through the night: alert, patient, ready to act, but never acting prematurely. That is what this system does. It does not just classify tickets. It watches every decision, including its own confidence, and the moment something looks wrong (low confidence, supported PII detected, an unknown ticket type), it stops and hands off to a human. The name is the philosophy: AI that knows when not to trust itself.
