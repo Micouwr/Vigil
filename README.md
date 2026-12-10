@@ -295,7 +295,8 @@ See [LICENSE](LICENSE) file for complete terms.
 
 **System Owner:** William Ryan Micou  
 **Repository:** https://github.com/Micouwr/Vigil  
-**Email:** micouwr2025@gmail.com
+**Project feedback:** hq.vigil@gmail.com  
+**Owner email:** micouwr2025@gmail.com
 
 ---
 
