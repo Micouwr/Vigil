@@ -771,7 +771,7 @@ def case_14_evaluator_module_absent(ctx):
 def case_15_ambiguous_recovery(ctx):
     """15. Ambiguous recovery: two plausible candidates, refusal."""
     make_repo(ctx)
-    evidence = run_once(ctx)
+    run_once(ctx)
     delete_tag_everywhere(ctx, ctx.initial)
     git(ctx.repo, "checkout", "-q", "-b", "side", ctx.initial)
     commit_file(ctx.repo, manifest_path(ctx.initial),

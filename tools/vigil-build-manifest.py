@@ -75,7 +75,6 @@ unambiguously, the script stops and requires human intervention.
 import argparse
 import ast
 import datetime
-import hashlib
 import json
 import os
 import subprocess
