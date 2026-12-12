@@ -2,23 +2,23 @@
 
 *AI that knows when not to trust itself.*
 
-Vigil is a governed support system that will not automate a ticket it does not trust. It reads incoming tickets, and when confidence is low, when supported PII is detected, or when the type is unknown or a compliance flag is raised, it sends the ticket to a human by rule in the code, not by the model's choice. Classification is the job underneath. Refusal is the point.
+Vigil is a governed support system that will not automate a ticket it does not trust. It evaluates a ticket, and when confidence is low, when supported PII is detected, or when the type is unknown or a compliance flag is raised, it makes a governed routing decision for human review by rule in the code, not by the model's choice. Classification is the job underneath. Refusal is the point.
 
-Tested on 26 real tickets: 88.5% right. All six labeled PII instances in the evaluation set were detected, and every mistake was sent to a human.
+Tested on 26 real tickets: 88.5% right. All six labeled PII instances in the evaluation set were detected, and every mistake was routed for human review.
 
 Built with Google Gemini 3.8 Flash to demonstrate practical application of AI management system requirements.
 
 ## Current state
 
-Working prototype: classification and governed routing. Basic GUI is demo harness only. Automated response is routing outcome, no intake or sending implementation. Not finished product.
+Working prototype: classification and governed routing. Basic GUI is demo harness only. Automated handling, intake, and sending are not implemented. Not a finished product.
 
 ## Product direction
 
-GUI operational-intelligence application, bounded AI judgment within each organization's authority structure. Longer-term vision, not current scope.
+GUI application shell is established product direction. The intended product includes automated ticket handling within defined rules and each organization's authority boundaries, with human escalation when Vigil cannot safely proceed. Broader operational-intelligence capabilities are longer-term vision, not current implementation scope.
 
 ## Governance evidence
 
-Matrix Rev11 governing. Ten C2 findings formally closed; C2 itself remains open, 003/004 candidate-dependent. Release-stage blockers R8, C2, C3. FA-R1 open pending classification. Full PC suite 138/139, case 111 FAILED under bounded exception.
+Matrix Rev13 governing. Ten C2 findings formally closed; C2 itself remains open, 003/004 candidate-dependent. Release-stage blockers R8, C2, C3. FA-R1 closed within direct-call scope, indirect paths retained as limitations. 149-case build-manifest test-driver suite on Ryan PC: 148/149, case 111 FAILED under bounded exception.
 
 ## Why "Vigil"?
 
@@ -44,8 +44,9 @@ flowchart TD
     B --> C[Gemini classification, redacted text]
     C --> D[Escalation rules, checked in order]
     D -->|Compliance flag, unknown type, confidence below 0.7, or supported PII detected| E[Human review]
-    D -->|No rule applies| F[Automated response]
+    D -->|No rule applies| F[Automated routing decision]
     E --> G[Decision log: every controlled decision reaching the logging step, per-day files, supported PII types redacted]
+    F --> G
 ```
 
 Every check can divert the ticket to a human. The routing rules are enforced in code from the versioned policy artifact (`governance/config/routing_policies/v1.0.yaml`, interpreted by `bot_engine/routing_policy.py`), not left to the model's judgment. An unexpected classification exception before a usable result reaches the logging step has no primary record.

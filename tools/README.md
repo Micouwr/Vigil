@@ -1,6 +1,6 @@
 # Tools Documentation - Vigil Prototype
 
-**Last Updated:** 2025-11-29
+**Last Updated:** 2026-12-12
 **Owner:** William Ryan Micou
 **Purpose:** Documentation for monitoring and audit tools
 
@@ -16,7 +16,9 @@ This directory contains tools for monitoring, auditing, and analyzing the Vigil 
 ```
 tools/
 ├── README.md (This file)
-└── fallback_viewer.py (Fallback log analysis tool)
+├── fallback_viewer.py (Fallback log analysis tool)
+├── vigil-build-manifest.py (Governed build-manifest and evidence tool)
+└── vigil-build-manifest-test-driver.py (Scratch-repository test driver)
 ```
 
 ---
@@ -50,6 +52,14 @@ tools/
 **Average confidence:** Average confidence is the mean over completed decisions with a valid finite numeric confidence score, excluding API failures, preprocessing failures, and model skips. The same population rule applies to the average by route.
 
 **Decision-record persistence:** The decision log is single-writer: the router is the only writer. Each entry carries a UUIDv4 decision ID assigned when the ticket arrives, plus the optional source ticket ID and redacted subject and sender when supplied, and the routing decision. Diagnostic fields about a failed write (record status, failure category, error type) appear in the returned result only and are never stored in the log entry. There is no automatic deletion, rotation, or enforced retention period for the primary per-day decision logs in Vigil itself; the operator is responsible for deleting old day files. This does not describe the optional rotation script for the legacy fallback log and LLM error log, which does not rotate primary decision logs. Record confirmation and "Persistence not confirmed" reporting are defined in `governance/ai_policy.md`.
+
+### Build Manifest Tool (`vigil-build-manifest.py`)
+
+**Purpose:** Create the governed build/environment manifest and its evidence commit and tag for a fixed Vigil revision. It refuses unsafe or ambiguous evidence states instead of publishing a manifest it cannot support.
+
+**Test driver:** `vigil-build-manifest-test-driver.py` runs the tool against scratch Git repositories. It requires `vigil-build-manifest.py` in the same directory.
+
+The script docstring references its historical C2 and Revision 11 implementation basis. That reference is provenance, not the current governing validation matrix. Matrix Rev13 is governing.
 
 ---
 
