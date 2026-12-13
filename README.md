@@ -20,6 +20,8 @@ GUI application shell is established product direction. The intended product inc
 
 Matrix Rev13 governing. Ten C2 findings formally closed; C2 itself remains open, 003/004 candidate-dependent. Release-stage blockers R8, C2, C3. FA-R1 closed within direct-call scope, indirect paths retained as limitations. 149-case build-manifest test-driver suite on Ryan PC: 148/149, case 111 FAILED under bounded exception.
 
+Unified source analysis is review tooling on the integration branch, not a completed security guarantee or release-ready capability. It produces static source facts for separate provenance and security review. [LIM-001 through LIM-006](governance/unified-analysis-limitations.json) remain open, Section A remains open, and policy-independence mutation coverage is incomplete across scope, inputs, configuration, classification, evidence generation, and reporting. Commit 3 CI verification confirms the current tests and provenance check pass; it does not validate the whole unified analysis core.
+
 ## Why "Vigil"?
 
 A vigil is keeping watch through the night: alert, patient, ready to act, but never acting prematurely. That is what this system does. It does not just classify tickets. It watches every decision, including its own confidence, and the moment something looks wrong (low confidence, supported PII detected, an unknown ticket type), it stops and hands off to a human. The name is the philosophy: AI that knows when not to trust itself.

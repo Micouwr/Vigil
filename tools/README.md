@@ -1,6 +1,6 @@
 # Tools Documentation - Vigil Prototype
 
-**Last Updated:** 2026-12-12
+**Last Updated:** 2026-12-13
 **Owner:** William Ryan Micou
 **Purpose:** Documentation for monitoring and audit tools
 
@@ -18,7 +18,8 @@ tools/
 ├── README.md (This file)
 ├── fallback_viewer.py (Fallback log analysis tool)
 ├── vigil-build-manifest.py (Governed build-manifest and evidence tool)
-└── vigil-build-manifest-test-driver.py (Scratch-repository test driver)
+├── vigil-build-manifest-test-driver.py (Scratch-repository test driver)
+└── source_analysis/ (Unified source-analysis review tooling)
 ```
 
 ---
@@ -60,6 +61,20 @@ tools/
 **Test driver:** `vigil-build-manifest-test-driver.py` runs the tool against scratch Git repositories. It requires `vigil-build-manifest.py` in the same directory.
 
 The script docstring references its historical C2 and Revision 11 implementation basis. That reference is provenance, not the current governing validation matrix. Matrix Rev13 is governing.
+
+### Unified Source Analysis (`source_analysis/`)
+
+**Purpose:** Static review tooling that produces source facts for separate provenance and security policies. It does not import or execute analyzed source. It is not a completed security guarantee, runtime replacement, or release-ready capability.
+
+**Provenance command:** Run from the repository root.
+
+```bash
+python -m tools.source_analysis.check_provenance --baseline-manifest governance/provenance-baseline.json
+```
+
+The command derives actual Git HEAD/tree, requires a clean working tree, verifies the baseline commit/tree, checks manifest hashes against baseline Git blobs, and fails on AST unresolved items, unresolved provenance, or divergence. `verified_clean` applies only to the defined routing-policy provenance scope, not the whole application.
+
+**Open limitations:** [LIM-001 through LIM-006](../governance/unified-analysis-limitations.json) remain open. Section A remains open. Policy-independence mutation coverage is incomplete across scope, inputs, configuration, classification, evidence generation, and reporting. Commit 3 CI verification confirms current tests and the provenance check pass; it does not establish broader validation of the unified analysis core.
 
 ---
 
