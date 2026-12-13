@@ -12,9 +12,10 @@ class Phase5Tests(unittest.TestCase):
         self.assertEqual(data['version'],1)
         self.assertTrue(data['mappings'])
 
-import sys,tempfile,hashlib,subprocess
+import os,sys,tempfile,hashlib,subprocess
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
 from source_analysis import create_snapshot,security_policy,evidence_bundle,render_report
+from source_analysis import check_provenance
 from source_analysis.check_provenance import main as check_main
 class CorrectionTests(unittest.TestCase):
     def snap(self,text):
@@ -44,6 +45,25 @@ class CorrectionTests(unittest.TestCase):
         root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n');(root/'integration.txt').write_text('integration\n');self.git(root,'add','integration.txt');self.git(root,'commit','-m','integration');self.assertEqual(check_main(self.args(root,m)),0);(root/'dirty.txt').write_text('dirty\n');self.assertEqual(check_main(self.args(root,m)),1)
     def test_manifest_hash_checked_against_baseline_blob_not_current(self):
         root,s=self.snap('x=1\n');m=self.manifest(root,'x=2\n');(root/'bot_engine/routing_policy.py').write_text('x=2\n');self.git(root,'add','.');self.git(root,'commit','-m','current');self.assertEqual(check_main(self.args(root,m)),1)
+    def test_crlf_working_tree_uses_git_blob_bytes(self):
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n');(root/'bot_engine/routing_policy.py').unlink();subprocess.run(['git','-C',str(root),'-c','core.autocrlf=true','checkout','--','bot_engine/routing_policy.py'],check=True);self.assertEqual((root/'bot_engine/routing_policy.py').read_bytes(),b'x=1\r\n')
+        old={k:os.environ.get(k) for k in ('GIT_CONFIG_COUNT','GIT_CONFIG_KEY_0','GIT_CONFIG_VALUE_0')}
+        os.environ.update({'GIT_CONFIG_COUNT':'1','GIT_CONFIG_KEY_0':'core.autocrlf','GIT_CONFIG_VALUE_0':'true'})
+        try:self.assertEqual(check_main(self.args(root,m)),0)
+        finally:
+            for k,v in old.items():
+                if v is None:os.environ.pop(k,None)
+                else:os.environ[k]=v
+    def test_head_change_during_check_fails_closed(self):
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n');original=check_provenance._git;calls={'head':0}
+        def changing_git(root_arg,*args):
+            if args==('rev-parse','HEAD'):
+                calls['head']+=1
+                if calls['head']>1:return 0,b'0'*40,''
+            return original(root_arg,*args)
+        check_provenance._git=changing_git
+        try:self.assertEqual(check_main(self.args(root,m)),1)
+        finally:check_provenance._git=original
     def test_non_default_scope(self):
         root,s=self.snap('x=1\n');(root/'bot_engine/helper.py').write_text('y=2\n');self.git(root,'init');self.git(root,'config','user.email','test@example.com');self.git(root,'config','user.name','Test');self.git(root,'add','.');self.git(root,'commit','-m','baseline');manifest={'candidate_commit':self.git_out(root,'rev-parse','HEAD'),'candidate_tree':self.git_out(root,'rev-parse','HEAD^{tree}'),'files':{'bot_engine/helper.py':hashlib.sha256(b'y=2\n').hexdigest()}};m=root/'baseline.json';m.write_text(json.dumps(manifest));self.git(root,'add','baseline.json');self.git(root,'commit','-m','manifest');self.assertEqual(check_main(self.args(root,m)+['--scope','bot_engine/helper.py']),0)
     def test_provenance_syntax_unresolved_report(self):
