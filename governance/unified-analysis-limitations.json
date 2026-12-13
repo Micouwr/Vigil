@@ -1,0 +1,50 @@
+[
+  {
+    "id": "LIM-001",
+    "description": "Tree ID externally retrieved; snapshot does not verify commit-to-tree relationship",
+    "impact": "Candidate identity relies on external GitHub API evidence",
+    "status": "open",
+    "responsible_phase": "Phase 6 candidate decision",
+    "closure_criteria": "Independent commit/tree verification implemented or Ryan formally accepts boundary with rationale"
+  },
+  {
+    "id": "LIM-002",
+    "description": "Bounded lexical binding graph; global/nonlocal and comprehension assignment expressions not fully modeled",
+    "impact": "Some references may resolve incorrectly",
+    "status": "open",
+    "responsible_phase": "Before runtime integration",
+    "closure_criteria": "Semantics implemented and tested or Ryan formally accepts boundary"
+  },
+  {
+    "id": "LIM-003",
+    "description": "External-unknown imports unverified",
+    "impact": "Runtime target identity not established",
+    "status": "open; Phase 5 individual disposition evidence insufficient for external unknown imports/ambiguous references",
+    "responsible_phase": "Phase 5 disposition",
+    "closure_criteria": "Each external unknown dispositioned with evidence or formally accepted"
+  },
+  {
+    "id": "LIM-004",
+    "description": "Network classifier misses Gemini client and dynamically imported httpx",
+    "impact": "Security inventory undercounts network mechanisms",
+    "status": "open",
+    "responsible_phase": "Phase 5 security disposition",
+    "closure_criteria": "Classifier/disposition covers known network paths with tests"
+  },
+  {
+    "id": "LIM-005",
+    "description": "Security occurrences are candidates, not reachability/controllability dispositions",
+    "impact": "Section A cannot close on inventory alone",
+    "status": "analyst worksheet drafted externally, pending three-way review; remains open",
+    "responsible_phase": "Phase 5",
+    "closure_criteria": "Analyst worksheet dispositions every occurrence and relevant unresolved item"
+  },
+  {
+    "id": "LIM-006",
+    "description": "Existing detector dynamic-scope unresolved handling diverges from unified hash-status reporting",
+    "impact": "Equivalence cannot be claimed for dynamic routing-policy code",
+    "status": "remediation implemented externally, pending three-way verification; remains open",
+    "responsible_phase": "Phase 5 remediation and verification",
+    "closure_criteria": "Unified provenance unresolved for covered dynamic mechanisms, differential equivalence verified three-way; formal boundary acceptance only if Ryan explicitly reopens decision"
+  }
+]
