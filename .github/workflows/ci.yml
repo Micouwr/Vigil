@@ -11,6 +11,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v3
+      with:
+        fetch-depth: 0
     - name: Set up Python 3.11
       uses: actions/setup-python@v3
       with:
@@ -22,6 +24,12 @@ jobs:
     - name: Run tests
       run: |
         python -m pytest
+    - name: Run source-analysis tests
+      run: |
+        python -m pytest tests/source_analysis -q
+    - name: Check provenance unresolved and divergence
+      run: |
+        python -m tools.source_analysis.check_provenance --baseline-manifest governance/provenance-baseline.json
     - name: Lint with pyflakes
       run: |
         pip install pyflakes
