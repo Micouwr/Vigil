@@ -120,7 +120,9 @@ import importlib.machinery
 import importlib.metadata
 import importlib.util
 import json
+import ntpath
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -4141,45 +4143,75 @@ def case_111_windows_case_normalization(ctx):
 
     The module file on disk is acme/__init__.py (lowercase) and
     the distribution's RECORD lists ACME/__init__.py (uppercase).
-    Under the POSIX case rule the paths differ, so there is no
-    owner and the helper refuses. Under a Windows-like
-    case-insensitive rule the paths match and the helper
-    attributes the module to acme-dist. Calls the attribution
-    helper directly, since the case rule is a parameter of the
-    helper. The index record is built directly rather than read
-    through importlib.metadata, because files() drops RECORD
-    entries whose located path does not exist on disk, and on a
+    Explicit POSIX normalization keeps the paths different, so
+    there is no owner and the helper refuses. Explicit Windows
+    normalization matches them and attributes the module to
+    acme-dist. The omitted-rule call is checked separately
+    against the documented os.path.normcase platform contract,
+    using the exact record path and FileFinder-resolved disk
+    path supplied by this fixture. Calls the attribution helper
+    directly, since the case rule is a parameter of the helper.
+    The index record is built directly rather than read through
+    importlib.metadata, because files() drops RECORD entries
+    whose located path does not exist on disk, and on a
     case-sensitive filesystem the uppercase entry does not exist;
     the record is the helper's input contract (name, version,
     located files, error)."""
     dist_dir = os.path.join(ctx.base, "dists")
-    write_file(os.path.join(dist_dir, "acme", "__init__.py"),
-               "VALUE = 1\n")
+    disk_path = os.path.join(dist_dir, "acme", "__init__.py")
+    write_file(disk_path, "VALUE = 1\n")
     info = os.path.join(dist_dir, "acme_dist-1.0.dist-info")
     write_file(os.path.join(info, "METADATA"),
                "Metadata-Version: 2.1\nName: acme-dist\nVersion: 1.0\n")
     write_file(os.path.join(info, "RECORD"),
                "ACME/__init__.py,,\n"
                "acme_dist-1.0.dist-info/RECORD,,\n")
-    record = ("acme-dist", "1.0",
-              [os.path.join(dist_dir, "ACME", "__init__.py")], None)
-    finders = {dist_dir: importlib.machinery.FileFinder(
-        dist_dir, *loader_details())}
+    record_path = os.path.join(dist_dir, "ACME", "__init__.py")
+    record = ("acme-dist", "1.0", [record_path], None)
+
+    def fresh_finders():
+        return {dist_dir: importlib.machinery.FileFinder(
+            dist_dir, *loader_details())}
+
+    resolved_spec = fresh_finders()[dist_dir].find_spec("acme")
+    check(resolved_spec is not None and resolved_spec.origin is not None,
+          "fixture import must resolve to a disk path")
+    resolved_path = resolved_spec.origin
+    check(os.path.normpath(os.path.abspath(resolved_path)) ==
+          os.path.normpath(os.path.abspath(disk_path)),
+          "resolved path must be the fixture disk path")
     try:
         _script_mod._attribute_dotted_import(
-            ["acme"], [dist_dir], finders, [record])
+            ["acme"], [dist_dir], fresh_finders(), [record],
+            case_normalize=posixpath.normcase)
         check(False, "POSIX case rule must not match ACME to acme")
     except _script_mod.BuildError as error:
         check_contains(str(error), "acme",
                        "refusal must name the import")
-    finders = {dist_dir: importlib.machinery.FileFinder(
-        dist_dir, *loader_details())}
     result = _script_mod._attribute_dotted_import(
-        ["acme"], [dist_dir], finders, [record],
-        case_normalize=lambda path: path.lower())
+        ["acme"], [dist_dir], fresh_finders(), [record],
+        case_normalize=ntpath.normcase)
     check(result == ("acme-dist", "1.0"),
           "Windows case rule must attribute acme to acme-dist")
 
+    def default_path_key(path):
+        return os.path.normcase(
+            os.path.normpath(os.path.abspath(path)))
+
+    if default_path_key(record_path) == default_path_key(resolved_path):
+        result = _script_mod._attribute_dotted_import(
+            ["acme"], [dist_dir], fresh_finders(), [record])
+        check(result == ("acme-dist", "1.0"),
+              "platform default must follow os.path.normcase")
+    else:
+        try:
+            _script_mod._attribute_dotted_import(
+                ["acme"], [dist_dir], fresh_finders(), [record])
+            check(False,
+                  "platform default must follow os.path.normcase")
+        except _script_mod.BuildError as error:
+            check_contains(str(error), "acme",
+                           "refusal must name the import")
 
 def case_112_symlink_record_lists_link(ctx):
     """112. Symlink existence uses lexists, and a RECORD naming
