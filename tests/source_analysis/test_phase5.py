@@ -1,0 +1,47 @@
+import json,unittest
+from pathlib import Path
+class Phase5Tests(unittest.TestCase):
+    def test_worksheet_and_validation_map_present(self):
+        root=Path(__file__).resolve().parents[2]
+        worksheet=(root/'governance/unified-analysis-analyst-worksheet.md').read_text()
+        self.assertIn('pending',worksheet.lower())
+        data=json.loads((root/'governance/source-analysis-validation-map.json').read_text())
+        self.assertEqual(data['version'],1)
+        self.assertTrue(data['mappings'])
+
+import sys,tempfile,hashlib,subprocess
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
+from source_analysis import create_snapshot,security_policy,evidence_bundle,render_report
+from source_analysis.check_provenance import main as check_main
+class CorrectionTests(unittest.TestCase):
+    def snap(self,text):
+        d=tempfile.TemporaryDirectory();root=Path(d.name);(root/'bot_engine').mkdir();(root/'bot_engine/routing_policy.py').write_text(text);self.addCleanup(d.cleanup);return root,create_snapshot(root,['bot_engine/routing_policy.py'])
+    def test_security_syntax_unresolved_preserved_in_report(self):
+        root,s=self.snap('def broken(:\n');self.assertEqual(security_policy(s).status,'inventory_unresolved');self.assertIn('inventory_unresolved',render_report(evidence_bundle(s)))
+    def test_security_clean_complete(self):
+        root,s=self.snap('x=1\n');self.assertEqual(security_policy(s).status,'inventory_complete')
+    def git(self,root,*args):
+        subprocess.run(['git','-C',str(root),*args],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    def git_out(self,root,*args):
+        return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+    def manifest(self,root,text,sha=None,tree=None,commit=None):
+        self.git(root,'init');self.git(root,'config','user.email','test@example.com');self.git(root,'config','user.name','Test');self.git(root,'add','.');self.git(root,'commit','-m','baseline')
+        baseline=commit or self.git_out(root,'rev-parse','HEAD');baseline_tree=tree or self.git_out(root,'rev-parse','HEAD^{tree}')
+        manifest={'candidate_commit':baseline,'candidate_tree':baseline_tree,'files':{'bot_engine/routing_policy.py':sha or hashlib.sha256(text.encode()).hexdigest()}}
+        p=root/'baseline.json';p.write_text(json.dumps(manifest));self.git(root,'add','baseline.json');self.git(root,'commit','-m','manifest');return p
+    def args(self,root,m):
+        return ['--root',str(root),'--baseline-manifest',str(m)]
+    def test_baseline_match_mismatch_dynamic(self):
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n');self.assertEqual(check_main(self.args(root,m)),0)
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n','0'*64);self.assertEqual(check_main(self.args(root,m)),1)
+        root,s=self.snap('eval("1")\n');m=self.manifest(root,'eval("1")\n');self.assertEqual(check_main(self.args(root,m)),1)
+    def test_git_identity_failures_and_integration_head(self):
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n',commit='0'*40);self.assertEqual(check_main(self.args(root,m)),1)
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n',tree='0'*40);self.assertEqual(check_main(self.args(root,m)),1)
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=1\n');(root/'integration.txt').write_text('integration\n');self.git(root,'add','integration.txt');self.git(root,'commit','-m','integration');self.assertEqual(check_main(self.args(root,m)),0);(root/'dirty.txt').write_text('dirty\n');self.assertEqual(check_main(self.args(root,m)),1)
+    def test_manifest_hash_checked_against_baseline_blob_not_current(self):
+        root,s=self.snap('x=1\n');m=self.manifest(root,'x=2\n');(root/'bot_engine/routing_policy.py').write_text('x=2\n');self.git(root,'add','.');self.git(root,'commit','-m','current');self.assertEqual(check_main(self.args(root,m)),1)
+    def test_non_default_scope(self):
+        root,s=self.snap('x=1\n');(root/'bot_engine/helper.py').write_text('y=2\n');self.git(root,'init');self.git(root,'config','user.email','test@example.com');self.git(root,'config','user.name','Test');self.git(root,'add','.');self.git(root,'commit','-m','baseline');manifest={'candidate_commit':self.git_out(root,'rev-parse','HEAD'),'candidate_tree':self.git_out(root,'rev-parse','HEAD^{tree}'),'files':{'bot_engine/helper.py':hashlib.sha256(b'y=2\n').hexdigest()}};m=root/'baseline.json';m.write_text(json.dumps(manifest));self.git(root,'add','baseline.json');self.git(root,'commit','-m','manifest');self.assertEqual(check_main(self.args(root,m)+['--scope','bot_engine/helper.py']),0)
+    def test_provenance_syntax_unresolved_report(self):
+        root,s=self.snap('def broken(:\n');bundle=evidence_bundle(s,{'bot_engine/routing_policy.py':s.files[0].sha256});self.assertEqual(bundle['provenance']['status'],'unresolved');self.assertIn('unresolved',render_report(bundle))
