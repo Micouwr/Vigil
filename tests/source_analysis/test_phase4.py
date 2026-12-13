@@ -1,7 +1,7 @@
 import sys,tempfile,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
-from source_analysis import create_snapshot,compare_provenance,existing_detector_scope
+from source_analysis import create_snapshot,compare_provenance
 class Phase4Tests(unittest.TestCase):
     def snap(self,routing='x=1\n',router='y=2\n'):
         d=tempfile.TemporaryDirectory();root=Path(d.name);(root/'bot_engine').mkdir();(root/'bot_engine/routing_policy.py').write_text(routing);(root/'bot_engine/router.py').write_text(router);self.addCleanup(d.cleanup);return create_snapshot(root,['bot_engine/routing_policy.py','bot_engine/router.py'])

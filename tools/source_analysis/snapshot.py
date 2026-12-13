@@ -1,6 +1,6 @@
 """Source snapshot identity for unified analysis core Phase 1."""
 from __future__ import annotations
-import hashlib, os, posixpath, unicodedata
+import hashlib, posixpath, unicodedata
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
